@@ -1,11 +1,10 @@
-name: Gitian Build
+name: Gitian Build with retries
 
 # Builds the 0.16 release files with contrib/gitian-build.py. The files are
 # not signed; check them against a local Gitian build before a release.
 on:
   push:
-    tags:
-      - 'v0.16.*'
+    branches: [ci/gitian-rc2-retry]
 
 permissions:
   contents: read
@@ -27,13 +26,21 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: gobyte
+          ref: v0.16.2.3-rc2
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Gitian
         run: |
           sudo apt-get update -qq
-          ./gobyte/contrib/gitian-build.py --setup
+          sudo apt-get install -qq apt-cacher-ng
+          echo 'DlMaxRetries: 100' | sudo tee -a /etc/apt-cacher-ng/acng.conf
+          sudo systemctl restart apt-cacher-ng
+          for i in 1 2 3 4 5 6; do
+            if ./gobyte/contrib/gitian-build.py --setup; then exit 0; fi
+            echo "Setup failed, attempt $i"; sleep 30
+          done
+          exit 1
 
       - name: Build
         env:
@@ -42,11 +49,7 @@ jobs:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           args=(--build --os "$TARGET_OS" --jobs "$(nproc)" --memory 8000 --url "$REPO_URL" --detach-sign --no-commit)
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            ./gobyte/contrib/gitian-build.py "${args[@]}" gobyte-ci "${GITHUB_REF_NAME#v}"
-          else
-            ./gobyte/contrib/gitian-build.py "${args[@]}" --commit gobyte-ci "$GITHUB_SHA"
-          fi
+          ./gobyte/contrib/gitian-build.py "${args[@]}" gobyte-ci 0.16.2.3-rc2
 
       - name: Show the logs of a failed build
         if: failure()
