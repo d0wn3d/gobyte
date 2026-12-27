@@ -142,4 +142,31 @@ BOOST_FIXTURE_TEST_CASE(collateral_has_one_input_and_one_output, CollateralTesti
     BOOST_CHECK(!CCoinJoin::IsCollateralValid(make_collateral(1, 2)));
 }
 
+// Makes the protected check available without a server
+struct InOutsChecker : public CCoinJoinBaseSession {
+    using CCoinJoinBaseSession::IsValidInOuts;
+};
+
+BOOST_FIXTURE_TEST_CASE(validation_uses_session_denom_snapshot, TestingSetup)
+{
+    const CScript script{GetScriptForDestination(CKeyID(uint160(std::vector<unsigned char>(20, 1))))};
+    const int session_denom{CCoinJoin::AmountToDenomination(CCoinJoin::GetSmallestDenomination())};
+    const std::vector<CTxIn> vin{CTxIn(COutPoint(uint256S("01"), 0))};
+    const std::vector<CTxOut> vout{CTxOut(CCoinJoin::GetSmallestDenomination(), script)};
+    PoolMessage message{MSG_NOERR};
+    bool consume_collateral{false};
+
+    // Outputs with the given denomination pass that check and fail only later on the unknown input
+    BOOST_CHECK(!InOutsChecker::IsValidInOuts(vin, vout, session_denom, message, &consume_collateral));
+    BOOST_CHECK_EQUAL(message, ERR_MISSING_TX);
+    BOOST_CHECK(!consume_collateral);
+
+    // Another denomination is rejected before that, and the collateral may be charged
+    const int other_denom{CCoinJoin::AmountToDenomination(CCoinJoin::GetStandardDenominations().front())};
+    BOOST_REQUIRE(other_denom != session_denom);
+    BOOST_CHECK(!InOutsChecker::IsValidInOuts(vin, vout, other_denom, message, &consume_collateral));
+    BOOST_CHECK_EQUAL(message, ERR_DENOM);
+    BOOST_CHECK(consume_collateral);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

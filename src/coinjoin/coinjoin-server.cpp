@@ -481,6 +481,26 @@ void CCoinJoinServer::ConsumeCollateral(CConnman& connman, const CTransactionRef
     }
 }
 
+void CCoinJoinServer::ConsumeCollateralIfCurrentSession(CConnman& connman, int session_id, int session_denom, const CTransactionRef& txref)
+{
+    AssertLockNotHeld(cs_coinjoin);
+
+    {
+        LOCK(cs_coinjoin);
+        // The session may be over by now. Then its participants must not be charged anymore.
+        if (!IsCurrentSession(session_id, session_denom, POOL_STATE_ACCEPTING_ENTRIES)) return;
+        // Somebody may have sent the collateral of someone else
+        if (std::none_of(vecSessionCollaterals.begin(), vecSessionCollaterals.end(), [&txref](const CTransactionRef& txCollateral) { return *txCollateral == *txref; })) return;
+    }
+    ConsumeCollateral(connman, txref);
+}
+
+bool CCoinJoinServer::IsCurrentSession(int session_id, int session_denom, PoolState state) const
+{
+    AssertLockHeld(cs_coinjoin);
+    return nSessionID == session_id && nSessionDenom == session_denom && nState == state;
+}
+
 bool CCoinJoinServer::HasTimedOut() const
 {
     if (!fMasternodeMode) return false;
@@ -591,10 +611,23 @@ bool CCoinJoinServer::AddEntry(CConnman& connman, const CCoinJoinEntry& entry, P
 {
     if (!fMasternodeMode) return false;
 
-    if (GetEntriesCount() >= vecSessionCollaterals.size()) {
-        LogPrint(BCLog::COINJOIN, "CCoinJoinServer::%s -- ERROR: entries is full!\n", __func__);
-        nMessageIDRet = ERR_ENTRIES_FULL;
-        return false;
+    AssertLockNotHeld(cs_coinjoin);
+
+    int session_id;
+    int session_denom;
+    {
+        LOCK(cs_coinjoin);
+        if (nSessionID == 0 || nState != POOL_STATE_ACCEPTING_ENTRIES) {
+            nMessageIDRet = ERR_SESSION;
+            return false;
+        }
+        if (vecEntries.size() >= vecSessionCollaterals.size()) {
+            LogPrint(BCLog::COINJOIN, "CCoinJoinServer::%s -- ERROR: entries is full!\n", __func__);
+            nMessageIDRet = ERR_ENTRIES_FULL;
+            return false;
+        }
+        session_id = nSessionID;
+        session_denom = nSessionDenom;
     }
 
     if (!CCoinJoin::IsCollateralValid(*entry.txCollateral)) {
@@ -606,40 +639,52 @@ bool CCoinJoinServer::AddEntry(CConnman& connman, const CCoinJoinEntry& entry, P
     if (entry.vecTxDSIn.size() > COINJOIN_ENTRY_MAX_SIZE) {
         LogPrint(BCLog::COINJOIN, "CCoinJoinServer::%s -- ERROR: too many inputs! %d/%d\n", __func__, entry.vecTxDSIn.size(), COINJOIN_ENTRY_MAX_SIZE);
         nMessageIDRet = ERR_MAXIMUM;
-        ConsumeCollateral(connman, entry.txCollateral);
+        ConsumeCollateralIfCurrentSession(connman, session_id, session_denom, entry.txCollateral);
         return false;
     }
 
     std::vector<CTxIn> vin;
+    vin.reserve(entry.vecTxDSIn.size());
     for (const auto& txin : entry.vecTxDSIn) {
         LogPrint(BCLog::COINJOIN, "CCoinJoinServer::%s -- txin=%s\n", __func__, txin.ToString());
-
-        LOCK(cs_coinjoin);
-        for (const auto& inner_entry : vecEntries) {
-            for (const auto& txdsin : inner_entry.vecTxDSIn) {
-                if (txdsin.prevout == txin.prevout) {
-                    LogPrint(BCLog::COINJOIN, "CCoinJoinServer::%s -- ERROR: already have this txin in entries\n", __func__);
-                    nMessageIDRet = ERR_ALREADY_HAVE;
-                    // Two peers sent the same input? Can't really say who is the malicious one here,
-                    // could be that someone is picking someone else's inputs randomly trying to force
-                    // collateral consumption. Do not punish.
-                    return false;
-                }
-            }
-        }
         vin.emplace_back(txin);
     }
 
     bool fConsumeCollateral{false};
-    if (!IsValidInOuts(vin, entry.vecTxOut, nMessageIDRet, &fConsumeCollateral)) {
+    if (!IsValidInOuts(vin, entry.vecTxOut, session_denom, nMessageIDRet, &fConsumeCollateral)) {
         LogPrint(BCLog::COINJOIN, "CCoinJoinServer::%s -- ERROR! IsValidInOuts() failed: %s\n", __func__, CCoinJoin::GetMessageByID(nMessageIDRet));
         if (fConsumeCollateral) {
-            ConsumeCollateral(connman, entry.txCollateral);
+            ConsumeCollateralIfCurrentSession(connman, session_id, session_denom, entry.txCollateral);
         }
         return false;
     }
 
-    WITH_LOCK(cs_coinjoin, vecEntries.push_back(entry));
+    {
+        LOCK(cs_coinjoin);
+        if (!IsCurrentSession(session_id, session_denom, POOL_STATE_ACCEPTING_ENTRIES)) {
+            nMessageIDRet = ERR_SESSION;
+            return false;
+        }
+        if (vecEntries.size() >= vecSessionCollaterals.size()) {
+            nMessageIDRet = ERR_ENTRIES_FULL;
+            return false;
+        }
+        for (const auto& txin : vin) {
+            for (const auto& inner_entry : vecEntries) {
+                for (const auto& txdsin : inner_entry.vecTxDSIn) {
+                    if (txdsin.prevout == txin.prevout) {
+                        LogPrint(BCLog::COINJOIN, "CCoinJoinServer::%s -- ERROR: already have this txin in entries\n", __func__);
+                        nMessageIDRet = ERR_ALREADY_HAVE;
+                        // Two peers sent the same input? Can't really say who is the malicious one here,
+                        // could be that someone is picking someone else's inputs randomly trying to force
+                        // collateral consumption. Do not punish.
+                        return false;
+                    }
+                }
+            }
+        }
+        vecEntries.push_back(entry);
+    }
 
     LogPrint(BCLog::COINJOIN, "CCoinJoinServer::%s -- adding entry %d of %d required\n", __func__, GetEntriesCount(), CCoinJoin::GetMaxPoolParticipants());
     nMessageIDRet = MSG_ENTRIES_ADDED;

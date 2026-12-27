@@ -384,7 +384,7 @@ protected:
 
     void SetNull();
 
-    bool IsValidInOuts(const std::vector<CTxIn>& vin, const std::vector<CTxOut>& vout, PoolMessage& nMessageIDRet, bool* fConsumeCollateralRet) const;
+    static bool IsValidInOuts(const std::vector<CTxIn>& vin, const std::vector<CTxOut>& vout, int session_denom, PoolMessage& nMessageIDRet, bool* fConsumeCollateralRet);
 
 public:
     // Atomic because the message-handling and scheduler threads write it while those threads and

@@ -43,6 +43,8 @@ private:
     void ChargeRandomFees(CConnman& connman);
     /// Consume collateral in cases when peer misbehaved
     void ConsumeCollateral(CConnman& connman, const CTransactionRef& txref);
+    /// Consume the collateral of an entry, but only if the session is still accepting entries and holds that collateral
+    void ConsumeCollateralIfCurrentSession(CConnman& connman, int session_id, int session_denom, const CTransactionRef& txref);
 
     /// Check for process
     void CheckPool(CConnman& connman);
@@ -52,6 +54,8 @@ private:
 
     /// Is this nDenom and txCollateral acceptable?
     bool IsAcceptableDSA(const CCoinJoinAccept& dsa, PoolMessage& nMessageIDRet);
+    /// Is this still the session that was checked before cs_coinjoin was released?
+    bool IsCurrentSession(int session_id, int session_denom, PoolState state) const EXCLUSIVE_LOCKS_REQUIRED(cs_coinjoin);
     /// Record an accepted collateral and index its input prevouts
     void CommitSessionCollateral(const CMutableTransaction& txCollateral) EXCLUSIVE_LOCKS_REQUIRED(cs_coinjoin);
     bool CreateNewSession(const CCoinJoinAccept& dsa, PoolMessage& nMessageIDRet, CConnman& connman);
