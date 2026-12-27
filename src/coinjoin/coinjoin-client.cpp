@@ -479,6 +479,7 @@ bool CCoinJoinClientSession::SendDenominate(const std::vector<std::pair<CTxDSIn,
     LogPrint(BCLog::COINJOIN, "CCoinJoinClientSession::SendDenominate -- Submitting partial tx %s", tx.ToString()); /* Continued */
 
     // store our entry for later use
+    LOCK(cs_coinjoin);
     vecEntries.emplace_back(vecTxDSInTmp, vecTxOutTmp, txMyCollateral);
     RelayIn(vecEntries.back(), connman);
     nTimeLastSuccessfulStep = GetTime();
@@ -545,6 +546,11 @@ bool CCoinJoinClientSession::SignFinalTransaction(const CTransaction& finalTrans
 
     if (fMasternodeMode || pnode == nullptr) return false;
     if (!mixingMasternode) return false;
+
+    // Same order as in DoAutomaticDenominating. IsValidInOuts() below locks cs_main and mempool.cs, signing locks cs_wallet.
+    LOCK2(cs_main, mempool.cs);
+    LOCK(mixingWallet->cs_wallet);
+    LOCK(cs_coinjoin);
 
     finalMutableTransaction = finalTransactionNew;
     LogPrint(BCLog::COINJOIN, "CCoinJoinClientSession::%s -- finalMutableTransaction=%s", __func__, finalMutableTransaction.ToString()); /* Continued */
