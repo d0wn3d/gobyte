@@ -43,7 +43,7 @@ void CCoinJoinServer::ProcessMessage(CNode* pfrom, const std::string& strCommand
             return;
         }
 
-        if (IsSessionReady()) {
+        if (WITH_LOCK(cs_coinjoin, return IsSessionReady())) {
             // too many users in this session already, reject new ones
             LogPrint(BCLog::COINJOIN, "DSACCEPT -- queue is already full!\n");
             PushStatus(pfrom, STATUS_REJECTED, ERR_QUEUE_FULL, connman);
@@ -62,7 +62,7 @@ void CCoinJoinServer::ProcessMessage(CNode* pfrom, const std::string& strCommand
             return;
         }
 
-        if (vecSessionCollaterals.empty()) {
+        if (WITH_LOCK(cs_coinjoin, return vecSessionCollaterals.empty())) {
             {
                 TRY_LOCK(cs_vecqueue, lockRecv);
                 if (!lockRecv) return;
@@ -177,7 +177,7 @@ void CCoinJoinServer::ProcessMessage(CNode* pfrom, const std::string& strCommand
         }
 
         // do we have enough users in the current session?
-        if (!IsSessionReady()) {
+        if (!WITH_LOCK(cs_coinjoin, return IsSessionReady())) {
             LogPrint(BCLog::COINJOIN, "DSVIN -- session not complete!\n");
             PushStatus(pfrom, STATUS_REJECTED, ERR_SESSION, connman);
             return;
@@ -473,7 +473,7 @@ void CCoinJoinServer::ConsumeCollateral(CConnman& connman, const CTransactionRef
     }
 }
 
-bool CCoinJoinServer::HasTimedOut()
+bool CCoinJoinServer::HasTimedOut() const
 {
     if (!fMasternodeMode) return false;
 
@@ -511,16 +511,23 @@ void CCoinJoinServer::CheckForCompleteQueue(CConnman& connman)
 {
     if (!fMasternodeMode) return;
 
-    if (nState == POOL_STATE_QUEUE && IsSessionReady()) {
-        SetState(POOL_STATE_ACCEPTING_ENTRIES);
+    int session_denom;
+    size_t participants;
+    {
+        LOCK(cs_coinjoin);
+        if (nState != POOL_STATE_QUEUE || !IsSessionReady()) return;
 
-        CCoinJoinQueue dsq(nSessionDenom, WITH_LOCK(activeMasternodeInfoCs, return activeMasternodeInfo.outpoint), GetAdjustedTime(), true);
-        LogPrint(BCLog::COINJOIN, "CCoinJoinServer::CheckForCompleteQueue -- queue is ready, signing and relaying (%s) " /* Continued */
-                                  "with %d participants\n",
-            dsq.ToString(), vecSessionCollaterals.size());
-        dsq.Sign();
-        dsq.Relay(connman);
+        SetState(POOL_STATE_ACCEPTING_ENTRIES);
+        session_denom = nSessionDenom;
+        participants = vecSessionCollaterals.size();
     }
+
+    CCoinJoinQueue dsq(session_denom, WITH_LOCK(activeMasternodeInfoCs, return activeMasternodeInfo.outpoint), GetAdjustedTime(), true);
+    LogPrint(BCLog::COINJOIN, "CCoinJoinServer::CheckForCompleteQueue -- queue is ready, signing and relaying (%s) " /* Continued */
+                              "with %d participants\n",
+        dsq.ToString(), participants);
+    dsq.Sign();
+    dsq.Relay(connman);
 }
 
 // Check to make sure a given input matches an input in the pool and its scriptSig is valid
@@ -767,33 +774,48 @@ bool CCoinJoinServer::CreateNewSession(const CCoinJoinAccept& dsa, PoolMessage& 
 
 bool CCoinJoinServer::AddUserToExistingSession(const CCoinJoinAccept& dsa, PoolMessage& nMessageIDRet)
 {
-    if (!fMasternodeMode || nSessionID == 0 || IsSessionReady()) return false;
+    if (!fMasternodeMode) return false;
+
+    int session_id;
+    int session_denom;
+    {
+        LOCK(cs_coinjoin);
+        // we only add new users to an existing session when we are in queue mode
+        if (nSessionID == 0 || nState != POOL_STATE_QUEUE) {
+            nMessageIDRet = ERR_MODE;
+            LogPrint(BCLog::COINJOIN, "CCoinJoinServer::AddUserToExistingSession -- incompatible mode: nState=%d\n", nState);
+            return false;
+        }
+        if (IsSessionReady()) {
+            nMessageIDRet = ERR_QUEUE_FULL;
+            return false;
+        }
+        session_id = nSessionID;
+        session_denom = nSessionDenom;
+    }
 
     if (!IsAcceptableDSA(dsa, nMessageIDRet)) {
         return false;
     }
 
-    // we only add new users to an existing session when we are in queue mode
-    if (nState != POOL_STATE_QUEUE) {
-        nMessageIDRet = ERR_MODE;
-        LogPrint(BCLog::COINJOIN, "CCoinJoinServer::AddUserToExistingSession -- incompatible mode: nState=%d\n", nState);
-        return false;
-    }
-
-    if (dsa.nDenom != nSessionDenom) {
-        LogPrint(BCLog::COINJOIN, "CCoinJoinServer::AddUserToExistingSession -- incompatible denom %d (%s) != nSessionDenom %d (%s)\n",
-            dsa.nDenom, CCoinJoin::DenominationToString(dsa.nDenom), nSessionDenom, CCoinJoin::DenominationToString(nSessionDenom));
+    if (dsa.nDenom != session_denom) {
+        LogPrint(BCLog::COINJOIN, "CCoinJoinServer::AddUserToExistingSession -- incompatible denom %d (%s) != %d (%s)\n",
+            dsa.nDenom, CCoinJoin::DenominationToString(dsa.nDenom), session_denom, CCoinJoin::DenominationToString(session_denom));
         nMessageIDRet = ERR_DENOM;
         return false;
     }
 
     LOCK(cs_coinjoin);
 
-    // A scheduler-thread timeout can reset the session via SetNull() between the checks above
-    // and taking cs_coinjoin, so revalidate: a collateral must never be committed to a session
-    // that no longer exists.
-    if (nSessionID == 0 || nState != POOL_STATE_QUEUE) {
+    // The scheduler thread can reset the session between the checks above and taking cs_coinjoin,
+    // and another one can have started since, so revalidate: a collateral must only be committed
+    // to the session that it was checked for.
+    if (nSessionID != session_id || nSessionDenom != session_denom || nState != POOL_STATE_QUEUE) {
         nMessageIDRet = ERR_MODE;
+        return false;
+    }
+    if (IsSessionReady()) {
+        nMessageIDRet = ERR_QUEUE_FULL;
         return false;
     }
 
@@ -821,8 +843,10 @@ bool CCoinJoinServer::AddUserToExistingSession(const CCoinJoinAccept& dsa, PoolM
 }
 
 // Returns true if either max size has been reached or if the mix timed out and min size was reached
-bool CCoinJoinServer::IsSessionReady()
+bool CCoinJoinServer::IsSessionReady() const
 {
+    AssertLockHeld(cs_coinjoin);
+
     if (nState == POOL_STATE_QUEUE) {
         if ((int)vecSessionCollaterals.size() >= CCoinJoin::GetMaxPoolParticipants()) {
             return true;
