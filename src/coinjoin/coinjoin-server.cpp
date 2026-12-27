@@ -454,7 +454,15 @@ void CCoinJoinServer::ChargeRandomFees(CConnman& connman)
 {
     if (!fMasternodeMode) return;
 
-    for (const auto& txCollateral : vecSessionCollaterals) {
+    AssertLockNotHeld(cs_coinjoin);
+
+    std::vector<CTransactionRef> session_collaterals;
+    {
+        LOCK(cs_coinjoin);
+        session_collaterals = vecSessionCollaterals;
+    }
+
+    for (const auto& txCollateral : session_collaterals) {
         if (GetRandInt(100) > 10) return;
         LogPrint(BCLog::COINJOIN, "CCoinJoinServer::ChargeRandomFees -- charging random fees, txCollateral=%s", txCollateral->ToString()); /* Continued */
         ConsumeCollateral(connman, txCollateral);
