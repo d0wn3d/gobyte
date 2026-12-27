@@ -387,7 +387,9 @@ protected:
     bool IsValidInOuts(const std::vector<CTxIn>& vin, const std::vector<CTxOut>& vout, PoolMessage& nMessageIDRet, bool* fConsumeCollateralRet) const;
 
 public:
-    int nSessionDenom; // Users must submit a denom matching this
+    // Atomic because the message-handling and scheduler threads write it while those threads and
+    // RPC callers also read it without holding cs_coinjoin.
+    std::atomic<int> nSessionDenom; // Users must submit a denom matching this
 
     CCoinJoinBaseSession() :
         vecEntries(),
