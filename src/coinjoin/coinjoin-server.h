@@ -9,6 +9,8 @@
 #include <coinjoin/coinjoin.h>
 #include <net.h>
 
+#include <set>
+
 class CCoinJoinServer;
 class UniValue;
 
@@ -23,6 +25,10 @@ private:
     // Mixing uses collateral transactions to trust parties entering the pool
     // to behave honestly. If they don't it takes their money.
     std::vector<CTransactionRef> vecSessionCollaterals;
+    // Input prevouts of every transaction in vecSessionCollaterals, so a dsa whose collateral
+    // reuses one of them can be rejected without rescanning them all. Not a hash set: this class has a
+    // global instance, and SaltedOutpointHasher needs random numbers, which aren't ready that early.
+    std::set<COutPoint> setSessionCollateralPrevouts GUARDED_BY(cs_coinjoin);
 
     bool fUnitTest;
 
@@ -46,6 +52,8 @@ private:
 
     /// Is this nDenom and txCollateral acceptable?
     bool IsAcceptableDSA(const CCoinJoinAccept& dsa, PoolMessage& nMessageIDRet);
+    /// Record an accepted collateral and index its input prevouts
+    void CommitSessionCollateral(const CMutableTransaction& txCollateral) EXCLUSIVE_LOCKS_REQUIRED(cs_coinjoin);
     bool CreateNewSession(const CCoinJoinAccept& dsa, PoolMessage& nMessageIDRet, CConnman& connman);
     bool AddUserToExistingSession(const CCoinJoinAccept& dsa, PoolMessage& nMessageIDRet);
     /// Do we have enough users to take entries?
